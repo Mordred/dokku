@@ -238,7 +238,7 @@ Dokku will automatically expose the `web` process as a Kubernetes Service, with 
 
 ```json
 {
-  "formation": {  
+  "formation": {
     "internal-web": {
       "service": {
         "exposed": true
@@ -283,16 +283,28 @@ The default value may be set by passing an empty value for the option:
 dokku scheduler-k3s:set node-js-app letsencrypt-server
 ```
 
+You can also use own ClusterIssuer by setting `letsencry-server` to issuer name (e.g. if you have [`acmedns`](https://cert-manager.io/docs/configuration/acme/dns01/acme-dns/ named `acmedns`) for wildcard certificates):
+
+```shell
+dokku scheduler-k3s:set node-js-app letsencrypt-server acmedns
+```
+
 The `letsencrypt-server` property can also be set globally. The global default is `production`.
 
 ```shell
 dokku scheduler-k3s:set --global letsencrypt-server staging
 ```
 
+Or custom ClusterIssuer:
+
+```shell
+dokku scheduler-k3s:set --global letsencrypt-server acmedns
+```
+
 The default value may be set by passing an empty value for the option.
 
 ```shell
-dokku scheduler-k3s:set --global letsencrypt-server staging
+dokku scheduler-k3s:set --global letsencrypt-server
 ```
 
 Letsencrypt can be completely disabled for a given app by setting the `letsencrypt-server` to `false`

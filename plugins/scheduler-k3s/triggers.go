@@ -403,7 +403,8 @@ func TriggerSchedulerDeploy(scheduler string, appName string, imageTag string) e
 			issuerName = ""
 			tlsEnabled = false
 		default:
-			return fmt.Errorf("Invalid letsencrypt server config: %s", server)
+			issuerName = server
+			tlsEnabled = true
 		}
 	}
 
