@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -140,9 +141,11 @@ func TestIngressRouteTemplateTLSCreatesSeparateHTTPAndHTTPSRoutes(t *testing.T) 
 	}
 	httpRoutes := httpSpec["routes"].([]interface{})
 	httpRoute0 := httpRoutes[0].(map[string]interface{})
-	if _, ok := httpRoute0["middlewares"]; !ok {
-		t.Fatalf("expected HTTP route to contain redirect middleware, got %#v", httpRoute0)
+	httpMiddlewares, ok := httpRoute0["middlewares"].([]interface{})
+	if !ok {
+		t.Fatalf("expected HTTP route to contain middleware list, got %#v", httpRoute0)
 	}
+	assertMiddlewareNames(t, httpMiddlewares, "myapp-web-compression", "myapp-web-redirect-to-https")
 	if _, ok := httpSpec["tls"]; ok {
 		t.Fatalf("expected HTTP route to omit tls block, got %#v", httpSpec["tls"])
 	}
@@ -154,9 +157,11 @@ func TestIngressRouteTemplateTLSCreatesSeparateHTTPAndHTTPSRoutes(t *testing.T) 
 	}
 	httpsRoutes := httpsSpec["routes"].([]interface{})
 	httpsRoute0 := httpsRoutes[0].(map[string]interface{})
-	if _, ok := httpsRoute0["middlewares"]; ok {
-		t.Fatalf("expected HTTPS route to omit redirect middleware, got %#v", httpsRoute0["middlewares"])
+	httpsMiddlewares, ok := httpsRoute0["middlewares"].([]interface{})
+	if !ok {
+		t.Fatalf("expected HTTPS route to contain middleware list, got %#v", httpsRoute0)
 	}
+	assertMiddlewareNames(t, httpsMiddlewares, "myapp-web-compression")
 	tls, ok := httpsSpec["tls"].(map[string]interface{})
 	if !ok {
 		t.Fatalf("expected HTTPS route to include tls block, got %#v", httpsSpec["tls"])
@@ -179,10 +184,120 @@ func TestIngressRouteTemplateWithoutTLSKeepsSingleHTTPRoute(t *testing.T) {
 	}
 	httpRoutes := httpSpec["routes"].([]interface{})
 	httpRoute0 := httpRoutes[0].(map[string]interface{})
-	if _, ok := httpRoute0["middlewares"]; ok {
-		t.Fatalf("expected non-TLS route to omit redirect middleware, got %#v", httpRoute0["middlewares"])
+	httpMiddlewares, ok := httpRoute0["middlewares"].([]interface{})
+	if !ok {
+		t.Fatalf("expected non-TLS route to contain middleware list, got %#v", httpRoute0)
 	}
+	assertMiddlewareNames(t, httpMiddlewares, "myapp-web-compression")
 	if _, ok := httpSpec["tls"]; ok {
 		t.Fatalf("expected non-TLS route to omit tls block, got %#v", httpSpec["tls"])
+	}
+}
+
+func renderCompressionMiddlewareTemplate(t *testing.T, values map[string]interface{}) []map[string]interface{} {
+	t.Helper()
+
+	chartDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(chartDir, "templates"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	chartYAML := []byte("apiVersion: v2\nname: test\nversion: 0.0.1\n")
+	if err := os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), chartYAML, 0o644); err != nil {
+		t.Fatalf("write Chart.yaml: %v", err)
+	}
+
+	compressionTpl, err := templates.ReadFile("templates/chart/compression-middleware.yaml")
+	if err != nil {
+		t.Fatalf("read compression-middleware template: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(chartDir, "templates", "compression-middleware.yaml"), compressionTpl, 0o644); err != nil {
+		t.Fatalf("write compression-middleware template: %v", err)
+	}
+
+	helpersTpl, err := templates.ReadFile("templates/chart/_helpers.tpl")
+	if err != nil {
+		t.Fatalf("read _helpers: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(chartDir, "templates", "_helpers.tpl"), helpersTpl, 0o644); err != nil {
+		t.Fatalf("write _helpers: %v", err)
+	}
+
+	loaded, err := loader.Load(chartDir)
+	if err != nil {
+		t.Fatalf("load chart: %v", err)
+	}
+
+	renderValues, err := chartutil.ToRenderValues(loaded, values, chartutil.ReleaseOptions{Name: "test", Namespace: "default"}, nil)
+	if err != nil {
+		t.Fatalf("ToRenderValues: %v", err)
+	}
+
+	rendered, err := engine.Render(loaded, renderValues)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+
+	manifest, ok := rendered["test/templates/compression-middleware.yaml"]
+	if !ok {
+		t.Fatalf("compression-middleware.yaml not rendered; got: %v", rendered)
+	}
+
+	var docs []map[string]interface{}
+	decoder := yaml.NewDecoder(strings.NewReader(manifest))
+	for {
+		var doc map[string]interface{}
+		if err := decoder.Decode(&doc); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			t.Fatalf("yaml decode failed: %v\nrendered:\n%s", err, manifest)
+		}
+		if doc != nil {
+			docs = append(docs, doc)
+		}
+	}
+
+	return docs
+}
+
+func TestCompressionMiddlewareTemplateCreatesTraefikCompressMiddleware(t *testing.T) {
+	docs := renderCompressionMiddlewareTemplate(t, testIngressRouteValues(true))
+	if len(docs) != 1 {
+		t.Fatalf("expected 1 compression middleware, got %d", len(docs))
+	}
+
+	doc := findDocByName(t, docs, "myapp-web-compression")
+	if doc["kind"] != "Middleware" {
+		t.Fatalf("expected kind Middleware, got %#v", doc["kind"])
+	}
+
+	spec, ok := doc["spec"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected middleware spec map, got %#v", doc["spec"])
+	}
+	if _, ok := spec["compress"].(map[string]interface{}); !ok {
+		t.Fatalf("expected compress spec, got %#v", spec["compress"])
+	}
+}
+
+func assertMiddlewareNames(t *testing.T, middlewares []interface{}, want ...string) {
+	t.Helper()
+
+	got := make([]string, 0, len(middlewares))
+	for _, middleware := range middlewares {
+		entry, ok := middleware.(map[string]interface{})
+		if !ok {
+			t.Fatalf("expected middleware entry to be a map, got %#v", middleware)
+		}
+		name, ok := entry["name"].(string)
+		if !ok {
+			t.Fatalf("expected middleware name to be a string, got %#v", entry["name"])
+		}
+		got = append(got, name)
+	}
+
+	if !slices.Equal(got, want) {
+		t.Fatalf("expected middleware names %#v, got %#v", want, got)
 	}
 }
